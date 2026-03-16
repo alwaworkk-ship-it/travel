@@ -1,0 +1,39 @@
+User-agent: *
+Allow: /
+
+# Block non-content directories
+Disallow: /admin/
+Disallow: /api/
+Disallow: /private/
+Disallow: /*.json$
+
+# AI Crawlers - Allow for GEO visibility
+User-agent: GPTBot
+Allow: /
+
+User-agent: ChatGPT-User
+Allow: /
+
+User-agent: Google-Extended
+Allow: /
+
+User-agent: CCBot
+Allow: /
+
+User-agent: anthropic-ai
+Allow: /
+
+User-agent: Claude-Web
+Allow: /
+
+User-agent: PerplexityBot
+Allow: /
+
+User-agent: YouBot
+Allow: /
+
+# Sitemaps
+Sitemap: https://www.alwamarketing.com/sitemap.xml
+
+# LLMs
+# llms.txt: https://www.alwamarketing.com/llms.txt
