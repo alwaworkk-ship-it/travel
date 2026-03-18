@@ -1,106 +1,119 @@
 import { NextRequest, NextResponse } from "next/server";
 import { createServerClient } from "@/lib/supabase-server";
-import { createClientFolder, classifyFile, uploadFileToDrive } from "@/lib/google-drive";
+import { createClientFolder, classifyFile } from "@/lib/google-drive";
 import { sendOnboardingConfirmation, sendInternalNotification } from "@/lib/resend";
 
 export const runtime = "nodejs";
-export const maxDuration = 60;
+export const maxDuration = 30;
+
+interface UploadedFileRef {
+  path: string;
+  name: string;
+  type: string;
+}
 
 export async function POST(req: NextRequest) {
   try {
-    const fd = await req.formData();
+    const body = await req.json();
 
-    const get = (key: string) => fd.get(key) as string | null;
+    const {
+      company_name, industry, website,
+      contact_name, contact_email, contact_phone,
+      target_audience, target_age, target_region,
+      brand_voice, tone_keywords, brand_values,
+      content_pillars, content_examples, competitor_examples, posting_frequency,
+      platforms, social_accounts,
+      brand_colors, brand_fonts_description,
+      asset_folder_path, uploaded_files,
+    } = body;
 
-    const clientData = {
-      company_name: get("company_name") ?? "",
-      industry: get("industry") ?? "",
-      website: get("website") ?? null,
-      contact_name: get("contact_name") ?? "",
-      contact_email: get("contact_email") ?? "",
-      contact_phone: get("contact_phone") ?? null,
-      platforms: (get("platforms") ?? "").split(",").filter(Boolean),
-      goals: get("goals") ?? "",
-      target_audience: get("target_audience") ?? "",
-      brand_colors: get("brand_colors") ?? null,
-      brand_fonts: get("brand_fonts") ?? null,
-      brand_voice: get("brand_voice") ?? null,
-      brand_values: get("brand_values") ?? null,
-      status: "neu" as const,
-    };
-
-    // Validate required fields
-    if (!clientData.company_name || !clientData.contact_email) {
+    if (!company_name || !contact_email) {
       return NextResponse.json({ error: "Pflichtfelder fehlen" }, { status: 400 });
     }
 
-    // 1. Save client to Supabase
     const supabase = createServerClient();
+
+    // 1. Save client
     const { data: client, error: dbError } = await supabase
       .from("clients")
-      .insert(clientData)
+      .insert({
+        company_name, industry, website: website || null,
+        contact_name, contact_email, contact_phone: contact_phone || null,
+        target_audience, target_age: target_age || null, target_region: target_region || null,
+        brand_voice, tone_keywords: tone_keywords || null, brand_values: brand_values || null,
+        content_pillars: content_pillars || null, content_examples: content_examples || null,
+        competitor_examples: competitor_examples || null, posting_frequency: posting_frequency || null,
+        platforms: platforms ?? [],
+        social_accounts: social_accounts ?? [],
+        brand_colors: brand_colors || null,
+        brand_fonts_description: brand_fonts_description || null,
+        asset_folder_path: asset_folder_path || null,
+        status: "neu",
+      })
       .select()
       .single();
 
-    if (dbError) {
-      console.error("Supabase error:", dbError);
+    if (dbError || !client) {
+      console.error("Supabase insert error:", dbError);
       return NextResponse.json({ error: "Datenbankfehler" }, { status: 500 });
     }
 
-    // 2. Create Google Drive folder structure
+    // 2. Create Google Drive folder structure (fast – just folder creation)
     let driveFolderUrl: string | undefined;
-    let subfolders: Record<string, string> = {};
+    let rootFolderId: string | undefined;
 
     try {
-      const { rootFolderId, subfolders: sf } = await createClientFolder(clientData.company_name);
-      subfolders = sf;
+      const now = new Date();
+      const monthStr = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, "0")}`;
+      const folderName = `${company_name} – ${monthStr}`;
+      const result = await createClientFolder(folderName);
+      rootFolderId = result.rootFolderId;
       driveFolderUrl = `https://drive.google.com/drive/folders/${rootFolderId}`;
 
       await supabase
         .from("clients")
-        .update({ drive_folder_id: rootFolderId })
+        .update({ drive_folder_id: rootFolderId, drive_folder_url: driveFolderUrl })
         .eq("id", client.id);
     } catch (driveError) {
-      console.error("Google Drive error:", driveError);
-      // Continue – don't block the response if Drive fails
+      console.error("Drive folder creation error:", driveError);
+      // Non-fatal – continue
     }
 
-    // 3. Upload files to Google Drive (sorted by type)
-    const files = fd.getAll("files") as File[];
-    if (files.length > 0 && Object.keys(subfolders).length > 0) {
-      await Promise.allSettled(
-        files.map(async (file) => {
-          const targetFolder = classifyFile(file.name);
-          const folderId = subfolders[targetFolder] ?? subfolders["05_Dokumente"];
-          if (!folderId) return;
+    // 3. Queue files for async Drive upload
+    if (uploaded_files?.length > 0 && rootFolderId) {
+      const queueItems = (uploaded_files as UploadedFileRef[]).map((f) => ({
+        client_id: client.id,
+        storage_path: f.path,
+        original_filename: f.name,
+        mime_type: f.type || "application/octet-stream",
+        target_drive_folder: classifyFile(f.name),
+        status: "pending",
+      }));
 
-          const buffer = Buffer.from(await file.arrayBuffer());
-          await uploadFileToDrive(buffer, file.name, file.type || "application/octet-stream", folderId);
-        })
-      );
+      await supabase.from("upload_queue").insert(queueItems);
     }
 
-    // 4. Send confirmation emails
-    try {
-      await Promise.allSettled([
-        sendOnboardingConfirmation({
-          to: clientData.contact_email,
-          contactName: clientData.contact_name,
-          companyName: clientData.company_name,
-          driveFolderUrl,
-        }),
-        sendInternalNotification({
-          companyName: clientData.company_name,
-          contactName: clientData.contact_name,
-          contactEmail: clientData.contact_email,
-          platforms: clientData.platforms.join(", "),
-        }),
-      ]);
-    } catch (emailError) {
-      console.error("Email error:", emailError);
-    }
+    // 4. Send emails (non-blocking)
+    Promise.allSettled([
+      sendOnboardingConfirmation({
+        to: contact_email,
+        contactName: contact_name,
+        companyName: company_name,
+        driveFolderUrl,
+      }),
+      sendInternalNotification({
+        companyName: company_name,
+        contactName: contact_name,
+        contactEmail: contact_email,
+        platforms: (platforms as string[]).join(", "),
+      }),
+    ]).catch(console.error);
 
-    return NextResponse.json({ success: true, clientId: client.id, driveFolderUrl });
+    return NextResponse.json({
+      success: true,
+      clientId: client.id,
+      driveFolderUrl,
+    });
   } catch (error) {
     console.error("Onboarding error:", error);
     return NextResponse.json({ error: "Interner Serverfehler" }, { status: 500 });
